@@ -36,7 +36,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/prepare-vodka075.py --vodka vodka-base --out vodka-candidate --ledger candidate075.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/verify-vodka071-source.py --source vodka-candidate --ledger candidate075.json --expected-tree 5b8797af2395ada500cfc6059fd26183bd66673d
+          python tools/verify-vodka071-source.py --source vodka-candidate --ledger candidate075.json --expected-tree 50676c146c1697e4f60951ba2c7757e62f088d39
       - name: Memory lifecycle and compact layout generator tests
         run: |
           python tools/test-memory-lifecycle.py
