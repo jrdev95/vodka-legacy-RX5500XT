@@ -611,8 +611,24 @@ index db1aac7..e300ebe 100644
          ];
          for (part, entry) in passes {
              let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 0283bf5..3498ea1 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -145,6 +145,11 @@ static FULL: AtomicU64 = AtomicU64::new(0);
+ /// and the report come every five.)
+ static FRAMES: AtomicU64 = AtomicU64::new(0);
+ 
++/// Frames presented since the last report; 0 without `LARP_CARD_TIMES`.
++pub(crate) fn frames() -> f64 {
++    FRAMES.load(Ordering::Relaxed) as f64
++}
++
+ /// At each frame presented.
+ #[inline(always)]
+ pub(crate) fn frame() {
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index f6a7b16..45a1019 100644
+index f6a7b16..a531ba2 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -5707,7 +5707,10 @@ impl State {
@@ -723,6 +739,69 @@ index f6a7b16..45a1019 100644
              return None;
          }
          STORES.set(false);
+@@ -8449,7 +8486,7 @@ impl State {
+                 && crate::mesh_emu::compact_fits(bufs.compact_bytes, groups, emu.info.max_primitives));
+             if total <= cap {
+                 let fused = fused_for(total);
+-                let slot = bufs.next_slot();
++                let slot = bufs.next_slot(&list.mesh_emu_next);
+                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
+                     slot_index: slot.index,
+                     direct_groups: total,
+@@ -8484,7 +8521,7 @@ impl State {
+                 while base < total {
+                     let count = (total - base).min(cap);
+                     let fused = fused_for(count);
+-                    let slot = bufs.next_slot();
++                    let slot = bufs.next_slot(&list.mesh_emu_next);
+                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
+                         slot_index: slot.index,
+                         direct_groups: count,
+@@ -8540,7 +8577,7 @@ impl State {
+         let mut base = 0u32;
+         while base < total {
+             let count = (total - base).min(cap);
+-            let slot = bufs.next_slot();
++            let slot = bufs.next_slot(&list.mesh_emu_next);
+             if !self.bind_inner(
+                 list,
+                 p,
+@@ -8621,7 +8658,7 @@ impl State {
+         let mut base = 0;
+         while base < total {
+             let count = (total - base).min(cap);
+-            let slot = bufs.next_slot();
++            let slot = bufs.next_slot(&list.mesh_emu_next);
+             if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
+                 return false;
+             }
+@@ -8711,7 +8748,7 @@ impl State {
+         let single = safe_max == 1 && has_count == 0;
+         list.flush_mesh_emu();
+         self.sync_mesh_emu_flush(list);
+-        let slot = bufs.next_slot();
++        let slot = bufs.next_slot(&list.mesh_emu_next);
+         let l = &list.list;
+         crate::mesh_emu::uav_barrier_all(l);
+         let ind_before = list.mesh_emu_take_indirect(slot.index);
+@@ -8921,7 +8958,7 @@ impl State {
+                     list.keep_pair(&fused.cs_pso, &fused.cs_root);
+                 }
+             }
+-            let slot = bufs.next_slot();
++            let slot = bufs.next_slot(&list.mesh_emu_next);
+             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
+                 slot_index: slot.index,
+                 direct_groups: 0,
+@@ -8968,7 +9005,7 @@ impl State {
+ 
+         let l = &list.list;
+         for first_group in crate::mesh_emu::indirect_chunk_bases(cap, split) {
+-            let slot = bufs.next_slot();
++            let slot = bufs.next_slot(&list.mesh_emu_next);
+             crate::mesh_emu::uav_barrier_all(l);
+             let ind_before = list.mesh_emu_take_indirect(slot.index);
+             let out_before = list.mesh_emu_take_output(slot.index);
 @@ -12301,7 +12338,7 @@ impl State {
              return true;
          }
@@ -742,7 +821,7 @@ index f6a7b16..45a1019 100644
          };
          if !ran {
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index bcc4115..1843e47 100644
+index bcc4115..21984df 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -2693,9 +2693,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
@@ -760,11 +839,205 @@ index bcc4115..1843e47 100644
          let messages = debug
              .then(|| device.cast::<ID3D12InfoQueue>().ok())
              .flatten();
+@@ -3200,6 +3202,8 @@ pub(crate) struct HostList {
+     /// Whether any deferred emulated mesh draws are queued on this list.
+     mesh_emu_holding: std::sync::atomic::AtomicBool,
+     mesh_emu_used: std::sync::atomic::AtomicBool,
++    /// The list's turn in the ring of mesh emulation slots (`mesh_emu::Buffers::next_slot`).
++    pub(crate) mesh_emu_next: std::sync::atomic::AtomicU32,
+     ambient_used: std::sync::atomic::AtomicBool,
+     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
+     /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
+@@ -8818,6 +8822,7 @@ impl Host {
+                 barrier_marks: Mutex::default(),
+                 mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
++                mesh_emu_next: std::sync::atomic::AtomicU32::new(0),
+                 ambient_used: std::sync::atomic::AtomicBool::new(false),
+                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
+                 hudless: std::sync::atomic::AtomicU64::new(0),
+@@ -13411,6 +13416,7 @@ impl HostList {
+     /// Stash an emulated mesh draw for batched 3-phase processing on
+     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
+     /// would collide or the batch reached `RING` items.
++    #[track_caller]
+     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
+         let bit = 1u64 << item.slot_index;
+         let mut d = self.deferred();
+@@ -13421,6 +13427,7 @@ impl HostList {
+             drop(d);
+             if !items.is_empty() || !tail.is_empty() {
+                 self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
++            crate::mesh_emu::note_end(std::panic::Location::caller(), items.len());
+             crate::mesh_emu::flush_batch(self, &items, &tail);
+                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+             }
+@@ -13453,6 +13460,7 @@ impl HostList {
+     }
+ 
+     /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
++    #[track_caller]
+     pub(crate) fn flush_mesh_emu(&self) {
+         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+             return;
+@@ -13467,6 +13475,7 @@ impl HostList {
+         };
+         if !items.is_empty() || !tail.is_empty() {
+             self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
++            crate::mesh_emu::note_end(std::panic::Location::caller(), items.len());
+             crate::mesh_emu::flush_batch(self, &items, &tail);
+             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -17213,7 +17222,9 @@ impl Meter {
+                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 making = crate::pipeline::making(),
+             );
++            let since_report = crate::cardzones::frames();
+             crate::cardzones::report();
++            crate::mesh_emu::report(since_report);
+             crate::descriptor::demand::report(frames);
+             if let Some(report) = ON_EVERY_REPORT.get() {
+                 report();
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 41bd131..fd5022a 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -184,6 +184,7 @@ fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &
+ 
+ /// Runs `f` with the host list and draw state of a title list, if there
+ /// is a host GPU, flushing any pending emulated mesh batch first.
++#[track_caller]
+ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+     let this = thin::for_external(this);
+     if this.is_null() {
+@@ -243,6 +244,7 @@ fn borrowed_host<'a>(host: &Arc<HostLease>) -> &'a crate::host::HostList {
+ }
+ 
+ /// A recording method borrows only until its next call on this list.
++#[track_caller]
+ #[inline]
+ fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
+     let this = thin::for_external(this);
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
-index d9180ae..cb8f9b7 100644
+index d9180ae..c75da1c 100644
 --- a/crates/larp-gpu/src/mesh_emu.rs
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -545,7 +545,12 @@ fn batch_enabled_for(value: Option<&str>) -> bool {
+@@ -13,7 +13,7 @@ mod record;
+ 
+ use record::{PrepBindings, unchanged_extra};
+ use std::sync::OnceLock;
+-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ /// Lightweight per-interval counters for `LARP_LOG=info` profiling.
+ pub(crate) static STAT_DIRECT_BATCH: AtomicU64 = AtomicU64::new(0);
+@@ -34,6 +34,22 @@ static STAT_GLOBAL_BARRIERS: AtomicU64 = AtomicU64::new(0);
+ static STAT_PREP_ROOT_ELIDED: AtomicU64 = AtomicU64::new(0);
+ static STAT_EXTRA_ROOT_ELIDED: AtomicU64 = AtomicU64::new(0);
+ 
++/// With `LARP_CARD_TIMES`: how many batches each place in the source ended,
++/// and the draws in them. A batch that ends early costs the card a wait for
++/// each of its phases.
++static ENDED_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = std::sync::Mutex::new(Vec::new());
++
++pub(crate) fn note_end(at: &'static std::panic::Location<'static>, draws: usize) {
++    if draws == 0 || !crate::cardzones::times() {
++        return;
++    }
++    let mut ended = ENDED_AT.lock().unwrap_or_else(|e| e.into_inner());
++    match ended.iter_mut().find(|(known, ..)| *known == at) {
++        Some((_, batches, all)) => (*batches, *all) = (*batches + 1, *all + draws as u64),
++        None => ended.push((at, 1, draws as u64)),
++    }
++}
++
+ /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
+ pub(crate) fn report(frames: f64) {
+     if frames <= 0.0 {
+@@ -59,6 +75,14 @@ pub(crate) fn report(frames: f64) {
+     if db + di + ib + ii + sk + fl == 0 {
+         return;
+     }
++    let mut ended = std::mem::take(&mut *ENDED_AT.lock().unwrap_or_else(|e| e.into_inner()));
++    ended.sort_by_key(|&(_, batches, _)| std::cmp::Reverse(batches));
++    if !ended.is_empty() {
++        let places: Vec<String> = ended.iter().take(16)
++            .map(|(at, batches, draws)| format!("{}:{} {:.1} ({:.1})", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line(), *batches as f64 / frames, *draws as f64 / *batches as f64))
++            .collect();
++        tracing::info!("mesh_emu: what ended the batches, per frame (draws in each): {}", places.join("; "));
++    }
+     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
+     tracing::info!(
+         "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}, indexed_unpack={:.0}, prep_skipped={:.0}, scoped_barriers={:.0}, global_barriers={:.0}, prep_root_elided={:.0}, extra_root_elided={:.0}",
+@@ -136,7 +160,6 @@ pub(crate) struct Slot {
+ /// Shared host-side resources for emulated mesh shader execution.
+ pub(crate) struct Buffers {
+     pub(crate) slots: Vec<Slot>,
+-    pub(crate) next: AtomicUsize,
+     pub(crate) output_bytes: u64,
+     pub(crate) compact_bytes: u64,
+     pub(crate) prep_root: ID3D12RootSignature,
+@@ -162,11 +185,35 @@ pub(crate) struct Buffers {
+ unsafe impl Send for Buffers {}
+ unsafe impl Sync for Buffers {}
+ 
++fn ring_slot(next: &std::sync::atomic::AtomicU32, slots: usize) -> usize {
++    next.fetch_add(1, Ordering::Relaxed) as usize % slots
++}
++
++#[test]
++fn a_list_fills_the_whole_ring_whatever_other_lists_take() {
++    use std::sync::atomic::AtomicU32;
++    let (one, other) = (AtomicU32::new(5), AtomicU32::new(0));
++    for _ in 0..3 {
++        let mut mask = 0u64;
++        for _ in 0..32 {
++            let bit = 1u64 << ring_slot(&one, 32);
++            ring_slot(&other, 32);
++            assert_eq!(mask & bit, 0);
++            mask |= bit;
++        }
++        assert_eq!(mask, u32::MAX as u64);
++    }
++}
++
+ impl Buffers {
+-    /// Selects the next ring slot.
+-    pub(crate) fn next_slot(&self) -> &Slot {
+-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+-        &self.slots[i]
++    /// Selects the next ring slot of a list, by the list's own count. With one
++    /// count for all lists, those recorded at the same time took slots from
++    /// each other's turn, and a batch met a slot it already held (and ended)
++    /// after some 12 draws of the 32 the ring has room for. Lists share slots
++    /// either way: each hands them back in `COMMON`, and the queues wait for
++    /// each other (`mesh_emu_fence`).
++    pub(crate) fn next_slot(&self, next: &std::sync::atomic::AtomicU32) -> &Slot {
++        &self.slots[ring_slot(next, self.slots.len())]
+     }
+ 
+     pub(crate) fn slot_count(&self) -> usize {
+@@ -464,9 +511,18 @@ fn indexed_unpack_enabled_for(value: Option<&str>, batch: bool, compact: bool, w
+     matches!(value, Some("1" | "2")) && (batch || compact) && !wine
+ }
+ 
++/// `LARP_MESH_EMU_INDEXED`, or by default `1` on AMD cards without mesh
++/// shaders: without it every triangle runs the unpacking vertex shader three
++/// times, its neighbours' vertices or not.
++fn indexed_setting() -> Option<String> {
++    std::env::var("LARP_MESH_EMU_INDEXED").ok().or_else(|| {
++        (larp_shader::emit::host_is_amd() && larp_shader::emit::mesh_emulation()).then(|| "1".to_owned())
++    })
++}
++
+ pub(crate) fn indexed_unpack_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
++    *ON.get_or_init(|| indexed_unpack_enabled_for(indexed_setting().as_deref(),
+         batch_enabled(), compact_enabled(), crate::host::on_wine()))
+ }
+ 
+@@ -545,7 +601,12 @@ fn batch_enabled_for(value: Option<&str>) -> bool {
  }
  
  fn compact_enabled_for(value: Option<&str>) -> bool {
@@ -778,7 +1051,7 @@ index d9180ae..cb8f9b7 100644
  }
  
  pub(crate) fn queue_enabled_for(batch: bool, compact: bool) -> bool {
-@@ -577,7 +582,9 @@ pub(crate) fn fast_enabled() -> bool {
+@@ -577,7 +638,9 @@ pub(crate) fn fast_enabled() -> bool {
          let amd = larp_shader::emit::host_is_amd();
          let wave64 = larp_shader::emit::host_wave64_only();
          let dedicated = if amd && wave64 { host().map_or(0, |h| h.adapter_memory()) } else { 0 };
@@ -789,6 +1062,14 @@ index d9180ae..cb8f9b7 100644
          let enabled = fast_enabled_for(value.as_deref(), crate::host::on_wine(),
              std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1"), auto);
          tracing::info!(enabled, auto = enabled && value.is_none(), dedicated_mb = dedicated >> 20,
+@@ -1783,7 +1846,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+ 
+     Some(Buffers {
+         slots,
+-        next: AtomicUsize::new(0),
+         output_bytes,
+         compact_bytes: compact_size,
+         prep_root,
 diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
 index 0119f9e..9a2f0ac 100644
 --- a/crates/larp-gpu/src/pipeline.rs
