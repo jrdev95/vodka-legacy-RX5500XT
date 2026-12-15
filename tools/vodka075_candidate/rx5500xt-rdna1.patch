@@ -1,8 +1,8 @@
 diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
-index db1aac7..b5bb01d 100644
+index db1aac7..e300ebe 100644
 --- a/crates/larp-gpu/src/ambient.rs
 +++ b/crates/larp-gpu/src/ambient.rs
-@@ -379,6 +379,87 @@ fn specular() -> Option<Specular> {
+@@ -379,6 +379,145 @@ fn specular() -> Option<Specular> {
      })
  }
  
@@ -51,7 +51,7 @@ index db1aac7..b5bb01d 100644
 +}
 +
 +/// The two ends in use: those of [`outdoor`], or what the file named by
-+/// `LARP_AMBIENT_SPECULAR_OUTDOOR_FILE` holds (`low,high`), read again with
++/// `LARP_AMBIENT_SPECULAR_OUTDOOR_FILE` holds (`low,high`, then [`sky_fill`]), read again with
 +/// each line of the log so they can be tried while the title runs.
 +static OUTDOOR_ENDS: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 +
@@ -65,7 +65,14 @@ index db1aac7..b5bb01d 100644
 +    let Some(file) = FILE.get_or_init(|| std::env::var_os("LARP_AMBIENT_SPECULAR_OUTDOOR_FILE").map(Into::into)) else {
 +        return;
 +    };
-+    let read = std::fs::read_to_string(file).ok().and_then(|text| parse_outdoor(Some(&text))).filter(|o| !o.show);
++    let Ok(text) = std::fs::read_to_string(file) else {
++        return;
++    };
++    let (ends, fill) = split_fill(&text);
++    if let Some(fill) = fill {
++        *SKY_FILL.lock().unwrap_or_else(|e| e.into_inner()) = fill;
++    }
++    let read = parse_outdoor(Some(&ends)).filter(|o| !o.show);
 +    if let Some(o) = read {
 +        *OUTDOOR_ENDS.lock().unwrap_or_else(|e| e.into_inner()) = Some((o.low, o.high));
 +    }
@@ -79,18 +86,69 @@ index db1aac7..b5bb01d 100644
 +    set.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && (0.0..=0.5).contains(v)).unwrap_or(default)
 +}
 +
++/// The title's program that picks which rays its screen probes send
++/// (`CS_ScreenProbes_ActivateRays`).
++const PICKS_RAYS: &str = "39f0e9aeb156a61c";
++
++/// Whether the screen probes' rays are not even picked: they find nothing on
++/// cards without inline ray tracing, and picking them was the dearest dispatch
++/// of the frame on an RX 5500 XT (34 of 116 ms at a pier, 46 of 139 in a
++/// house). All it brought was the sky's light in the shade, up to
++/// [`sky_fill`] times the stand-in's estimate, which the stand-in then gives
++/// itself. On by default on AMD cards without mesh shaders while the estimate
++/// runs; `LARP_AMBIENT_PROBES=1` runs the program.
++fn no_probes() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = !crate::rt::on()
++            && larp_shader::emit::host_is_amd()
++            && larp_shader::emit::mesh_emulation()
++            && matches!(set(), Set::Estimate(_))
++            && std::env::var_os("LARP_AMBIENT_PROBES").is_none_or(|v| v != "1");
++        tracing::info!(left_out = on, "ambient: the program that picks the screen probes' rays (LARP_AMBIENT_PROBES=1 runs it)");
++        on
++    })
++}
++
++/// Whether a dispatch of `hash` is left out ([`no_probes`]).
++pub(crate) fn leaves_out(hash: &str) -> bool {
++    hash == PICKS_RAYS && no_probes()
++}
++
++/// How many times the estimate the sky's light may raise the shade to without
++/// the probes: 1.5, what the probes' light was held to, or the third number
++/// of `LARP_AMBIENT_SPECULAR_OUTDOOR_FILE` (1 to 2; more feeds on itself, as
++/// the estimate is made from the light of the frame before).
++static SKY_FILL: Mutex<f32> = Mutex::new(1.5);
++
++fn sky_fill() -> f32 {
++    *SKY_FILL.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The file's text: its first two numbers, and the third if it has a good one.
++fn split_fill(text: &str) -> (String, Option<f32>) {
++    let mut parts = text.split(',').map(str::trim);
++    let ends = parts.by_ref().take(2).collect::<Vec<_>>().join(",");
++    let fill = parts.next().and_then(|v| v.parse::<f32>().ok()).filter(|v| (1.0..=2.0).contains(v));
++    (ends, fill)
++}
++
 +fn smooth_define() -> String {
 +    let ours = !crate::rt::on() && larp_shader::emit::host_is_amd() && larp_shader::emit::mesh_emulation();
 +    let metres = parse_smooth(std::env::var("LARP_AMBIENT_SMOOTH").ok().as_deref(), if ours { 0.04 } else { 0.0 });
 +    static SAID: std::sync::Once = std::sync::Once::new();
 +    SAID.call_once(|| tracing::info!(metres, "ambient: the slope the diffuse stand-in reads (LARP_AMBIENT_SMOOTH)"));
-+    if metres > 0.0 { format!("\n#define SMOOTH_NORMAL {metres:?}") } else { String::new() }
++    let mut defines = if metres > 0.0 { format!("\n#define SMOOTH_NORMAL {metres:?}") } else { String::new() };
++    if no_probes() {
++        defines.push_str("\n#define NO_PROBES");
++    }
++    defines
 +}
 +
  /// `LARP_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
  /// title's own lighting put there, not of the stand-in's too.
  ///
-@@ -655,6 +736,14 @@ float3 blend_trace(float3 found, float4 traced, float scale) {
+@@ -655,6 +794,14 @@ float3 blend_trace(float3 found, float4 traced, float scale) {
  #define WORLD_ANCHORS (WORLD_STATE + 3)
  #define WORLD_RESULT (WORLD_ANCHORS + 8)
  #define PROBE_DEPTH (WORLD_RESULT + TX * TY)
@@ -105,7 +163,7 @@ index db1aac7..b5bb01d 100644
  
  float3 to_world(float3 p) {
      return camera_at.xyz + camera_right.xyz*p.x + camera_up.xyz*p.y + camera_forward.xyz*p.z;
-@@ -1254,6 +1343,83 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
+@@ -1254,6 +1401,83 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
  #ifdef BOUND
  RWTexture2D<float3> reflected : register(u0);
  groupshared float bound_held;
@@ -189,7 +247,7 @@ index db1aac7..b5bb01d 100644
  // The same image where the scene's depth was not among the program's tables
  // (no point, no normal, so no reflected direction): each texel takes the
  // light the points around the surface seen there hold, whatever its
-@@ -1283,7 +1449,23 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+@@ -1283,7 +1507,23 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
          found+=extra.rgb*compatible*max(level,0.0);
      }
  #endif
@@ -214,7 +272,7 @@ index db1aac7..b5bb01d 100644
      reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
  #else
      reflected[at.xy] = found;
-@@ -1377,6 +1559,23 @@ void raise_without_depth(uint3 at : SV_DispatchThreadID) {
+@@ -1377,6 +1617,23 @@ void raise_without_depth(uint3 at : SV_DispatchThreadID) {
      light[p] = pack(max(was, estimate));
  }
  
@@ -238,7 +296,7 @@ index db1aac7..b5bb01d 100644
  [RootSignature(RS)]
  [numthreads(8, 8, 1)]
  void raise(uint3 at : SV_DispatchThreadID) {
-@@ -1390,6 +1589,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
+@@ -1390,6 +1647,20 @@ void raise(uint3 at : SV_DispatchThreadID) {
      float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
      float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
      if (dot(n, c) > 0.0) n = -n;
@@ -259,7 +317,7 @@ index db1aac7..b5bb01d 100644
      // How open it is (as in beloooo's cd9f78ce).
      float open = 1.0;
      float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
-@@ -1455,7 +1668,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
+@@ -1455,7 +1726,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
          sum += w;
      }
      float3 total_light = float3(sr.w, sg.w, sb.w) / sum;
@@ -268,7 +326,23 @@ index db1aac7..b5bb01d 100644
      found = clamp(found, 0.2 * total_light, 2.5 * total_light);
      float3 room = cells[CELLS].rgb;
      room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
-@@ -1537,7 +1750,9 @@ const LEAST: usize = 13;
+@@ -1509,7 +1780,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     }
+     // What the program left counts as far as it can be true: the sky's light
+     // outdoors, not the blocks of other memory.
++#ifdef NO_PROBES
++    // The probes got no light this run ([`no_probes`]): what they brought was
++    // the sky's, up to `most` times the estimate.
++    float4 sky = cells[SKY_LIGHT];
++    was = max(found, 0.0) * most;
++    if (sky.y > 0.0 && finite1(sky.x)) was = min(was, exp2(min(sky.x, 16.0)));
++#else
+     was = limit_probe_light(was, found, most, no_ray);
++#endif
+     // Never under `least` times the estimate (1 without rays; the band's with them).
+     float3 now = max(was, found * least);
+     light[p] = pack(now);
+@@ -1537,7 +1816,9 @@ const LEAST: usize = 13;
  
  /// Bytes of the cells' buffer and of the points'.
  const CELLS: u64 = 64 * 36;
@@ -279,7 +353,7 @@ index db1aac7..b5bb01d 100644
  // Includes the readiness element at POINTS_READY in the shaders.
  const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
  
-@@ -1611,6 +1826,8 @@ struct Pass {
+@@ -1611,6 +1892,8 @@ struct Pass {
      reflect: Option<ID3D12PipelineState>,
      /// `None`: it did not compile (the others stand all the same).
      bound: Option<ID3D12PipelineState>,
@@ -288,7 +362,7 @@ index db1aac7..b5bb01d 100644
      cells: ID3D12Resource,
      points: ID3D12Resource,
  }
-@@ -1677,6 +1894,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+@@ -1677,6 +1960,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
              if fast_resolve { gather_define.push_str("\n#define PROBE_Z_CACHE"); }
              let mut raise_define = format!("RAISE\n#define AO_TAPS {ao_taps}");
              if fast_resolve { raise_define.push_str("\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE"); }
@@ -296,7 +370,7 @@ index db1aac7..b5bb01d 100644
              Ok(PerfPass {
                  gather: pipeline(&gather_define, s!("gather"))?,
                  raise: pipeline(&raise_define, s!("raise"))?,
-@@ -1702,7 +1920,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+@@ -1702,7 +1986,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
              trace: pipeline("TRACE_DIFFUSE", s!("trace_diffuse"))?,
          })
      })().inspect_err(|e| tracing::warn!(error = %e, "no history-aware diffuse light; keeping the spatial estimate")).ok() } else { None };
@@ -309,7 +383,7 @@ index db1aac7..b5bb01d 100644
      let raise_without_depth = if larp_shader::emit::host_is_amd() && larp_shader::emit::mesh_emulation() && !crate::rt::on() {
          pipeline("RAISE", s!("raise_without_depth"))
              .inspect_err(|error| tracing::warn!(%error, "depth-free diffuse recovery unavailable"))
-@@ -1710,7 +1932,18 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+@@ -1710,7 +1998,18 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
      } else { None };
      let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
      let reflect = if fill_asked() { None } else { pipeline("REFLECT", s!("reflect_light")).ok() };
@@ -329,7 +403,7 @@ index db1aac7..b5bb01d 100644
          pipeline("BOUND\n#define BOUND_SKY", s!("bound_light")).or_else(|_| pipeline("BOUND", s!("bound_light")))
      } else {
          pipeline("BOUND", s!("bound_light"))
-@@ -1733,6 +1966,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+@@ -1733,6 +2032,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
          air,
          reflect,
          bound,
@@ -337,7 +411,7 @@ index db1aac7..b5bb01d 100644
          cells: made(CELL_BYTES)?,
          points: made(POINT_BYTES)?,
      })
-@@ -1985,6 +2219,64 @@ static SAID_MISS: Said = Said {
+@@ -1985,6 +2285,65 @@ static SAID_MISS: Said = Said {
      layers: AtomicU64::new(0),
  };
  
@@ -395,6 +469,7 @@ index db1aac7..b5bb01d 100644
 +        sky_over_scene = ratio.exp2(),
 +        texels,
 +        scene,
++        fill = sky_fill(),
 +        "ambient: the title's sky against the scene (kept in reflections by LARP_AMBIENT_SPECULAR_OUTDOOR)"
 +    );
 +}
@@ -402,7 +477,7 @@ index db1aac7..b5bb01d 100644
  /// What came of a dispatch of the miss program, counted for the line.
  #[derive(Clone, Copy, PartialEq, Debug)]
  pub(crate) enum MissNote {
-@@ -2070,6 +2362,42 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+@@ -2070,6 +2429,42 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
      reflection_fill(list, views, false)
  }
  
@@ -445,7 +520,7 @@ index db1aac7..b5bb01d 100644
  pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool) -> bool {
      let Some(Specular { share, sky }) = specular() else {
          return false;
-@@ -2131,6 +2459,22 @@ pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool)
+@@ -2131,6 +2526,22 @@ pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool)
              uav_barrier(l);
              l.SetPipelineState(&w.bound);
          } else {
@@ -468,7 +543,16 @@ index db1aac7..b5bb01d 100644
              l.SetPipelineState(bound);
          }
          l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-@@ -2382,8 +2726,27 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+@@ -2277,7 +2688,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+     words[6] = views.depth_size[0];
+     words[7] = views.depth_size[1];
+     words[8] = 0.04f32.to_bits();
+-    words[MOST] = most.to_bits();
++    words[MOST] = if no_probes() && matches!(role, Role::Resolve) { sky_fill() } else { most }.to_bits();
+     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
+     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+     words[12] = u32::from(chroma_scrub());
+@@ -2382,8 +2793,37 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
  mod tests {
      use super::*;
  
@@ -495,15 +579,26 @@ index db1aac7..b5bb01d 100644
 +        }
 +    }
 +
++    #[test]
++    fn the_fill_is_the_third_number_of_the_file() {
++        assert_eq!(split_fill("24,48\r\n"), ("24,48".into(), None));
++        assert_eq!(split_fill("24, 48, 1.7\n"), ("24,48".into(), Some(1.7)));
++        for bad in ["24,48,0.5", "24,48,9", "24,48,NaN", "24,48,x", "24,48,"] {
++            assert_eq!(split_fill(bad), ("24,48".into(), None), "{bad}");
++        }
++        assert_eq!(parse_outdoor(Some(&split_fill("24,48,1.7").0)), parse_outdoor(Some("24,48")));
++    }
++
      #[test]
      fn the_passes_compile() {
          let passes = [
-@@ -2407,11 +2770,17 @@ mod tests {
+@@ -2407,11 +2847,18 @@ mod tests {
              ("LINK_HISTORY", s!("link_history")),
              ("TRACE_DIFFUSE", s!("trace_diffuse")),
              ("RAISE", s!("raise")),
 +            ("RAISE\n#define SMOOTH_NORMAL 0.04", s!("raise")),
 +            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE\n#define SMOOTH_NORMAL 0.04", s!("raise")),
++            ("RAISE\n#define SMOOTH_NORMAL 0.04\n#define NO_PROBES", s!("raise")),
              ("RAISE", s!("raise_without_depth")),
              ("AIR", s!("clear_air")),
              ("AIR\n#define AIR_ROOM", s!("clear_air")),
@@ -517,7 +612,7 @@ index db1aac7..b5bb01d 100644
          for (part, entry) in passes {
              let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index f6a7b16..d54fb47 100644
+index f6a7b16..45a1019 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -5707,7 +5707,10 @@ impl State {
@@ -532,6 +627,15 @@ index f6a7b16..d54fb47 100644
                  return false;
              }
              STORES.set(t.stores);
+@@ -6899,7 +6902,7 @@ impl State {
+     /// thread groups.
+     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+         self.rect_indirect_cache = None;
+-        if crate::pipeline::is_skipped(self.pipeline as This) {
++        if crate::pipeline::is_skipped(self.pipeline as This) || crate::pipeline::is_left_out(self.pipeline as This) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             crate::benchmark::dropped_draw();
+             #[cfg(feature = "diagnostics")]
 @@ -6938,7 +6941,7 @@ impl State {
              once!("dispatch: dropped, with a graphics pipeline");
              return;
@@ -619,6 +723,15 @@ index f6a7b16..d54fb47 100644
              return None;
          }
          STORES.set(false);
+@@ -12301,7 +12338,7 @@ impl State {
+             return true;
+         }
+         // Skip before the argument clamp can mutate the indirect buffer.
+-        if crate::pipeline::is_skipped(self.pipeline as This) {
++        if crate::pipeline::is_skipped(self.pipeline as This) || crate::pipeline::is_left_out(self.pipeline as This) {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+             return false;
 @@ -12562,7 +12599,7 @@ impl State {
                  #[cfg(feature = "diagnostics")]
                  PrepPath::Indirect,
@@ -676,6 +789,23 @@ index d9180ae..cb8f9b7 100644
          let enabled = fast_enabled_for(value.as_deref(), crate::host::on_wine(),
              std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1"), auto);
          tracing::info!(enabled, auto = enabled && value.is_none(), dedicated_mb = dedicated >> 20,
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 0119f9e..9a2f0ac 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1205,6 +1205,12 @@ pub(crate) fn is_skipped(this: This) -> bool {
+     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+ }
+ 
++/// Whether a dispatch of `this` is work the stand-in for the indirect light
++/// does without ([`crate::ambient::leaves_out`]).
++pub(crate) fn is_left_out(this: This) -> bool {
++    !this.is_null() && matches!(pipeline(this).shaders.as_slice(), [one] if crate::ambient::leaves_out(&one.hash))
++}
++
+ /// Counts a draw or dispatch of `this` intentionally skipped or dropped
+ /// for want of a host pipeline (diagnostics).
+ #[cfg(feature = "diagnostics")]
 diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
 index 1015e2f..6a4a86e 100644
 --- a/crates/larp-gpu/src/shader_replace.rs

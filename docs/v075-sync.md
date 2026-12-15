@@ -31,7 +31,7 @@ cd vodka-legacy-RX5500XT
 git init vodka-base
 git -C vodka-base fetch --no-tags https://github.com/skuza-oss/vodka.git 926b76cb0a931daeb6f8bf04cd99907f4ff2f1cf:refs/heads/vodka075
 python tools/prepare-vodka075.py --vodka vodka-base --out vodka-candidate --ledger candidate075.json
-python tools/verify-vodka071-source.py --source vodka-candidate --ledger candidate075.json --expected-tree 50676c146c1697e4f60951ba2c7757e62f088d39
+python tools/verify-vodka071-source.py --source vodka-candidate --ledger candidate075.json --expected-tree 7c3709cbf61119839c2ceeb0b36806a003da259a
 ```
 
 Compare against the validated 0.7.2 Legacy candidate `a6bac01` before switching hardware testing over. In particular, check the Issue #128 day/night and vehicle geometry, shader-cache warm and cold behavior, long driving, pressure and frame-time pacing. The branch contains source integration and a CI gate, not a tested public build.
